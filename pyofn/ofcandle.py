@@ -669,3 +669,39 @@ def _batch_params(params):
     if p['winsor'] is not None and not (0.0 < p['winsor'] < 0.5):
         raise ValueError('winsor musi należeć do (0, 0.5)')
     return p
+
+
+def _time_weights(time, t_end=None):
+    """Waga transakcji = czas obowiązywania jej ceny: t_{i+1} - t_i.
+    Ostatnia cena obowiązuje do t_end (jeśli podano), inaczej przez medianę dodatnich odstępów."""
+    t = np.asarray(time, dtype=float)
+    if t.size == 1:
+        return np.ones(1)
+    dt = np.diff(t)
+    if np.any(dt < 0):
+        raise ValueError('czasy transakcji muszą być niemalejące')
+    if t_end is not None:
+        last = float(t_end) - t[-1]
+        if last < 0:
+            raise ValueError('t_end wcześniejsze niż ostatnia transakcja')
+    else:
+        pos = dt[dt > 0]
+        last = float(np.median(pos)) if pos.size else 1.0
+    return np.append(dt, last)
+
+
+def _batch_weights(price, volume, time, t_end, wtype):
+    if isinstance(wtype, (list, tuple)):
+        w = np.ones(price.size)
+        for wt in wtype:
+            w = w * _batch_weights(price, volume, time, t_end, wt)
+        return w
+    if wtype == 'count':
+        wtype = 'clear'
+    if wtype == 'time':
+        if time is None:
+            raise ValueError("wtype='time' wymaga pola 'time' w danych dnia")
+        return _time_weights(time, t_end)
+    if wtype == 'volume' and volume is None:
+        raise ValueError("wtype='volume' wymaga pola 'volume' w danych dnia")
+    return compute_weights(price, volume, wtype)
