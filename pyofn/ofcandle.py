@@ -197,7 +197,9 @@ def weighted_percentile_interp(values, weights, percentile_points):
     Odpowiednik np.percentile ale dla danych z wagami.
     """
     # Sortowanie
-    sorter = np.argsort(values)
+    #sorter = np.argsort(values)
+
+    sorter = np.lexsort((weights, values))
     values = values[sorter]
     weights = weights[sorter]
 
