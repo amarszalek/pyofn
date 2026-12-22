@@ -2,6 +2,7 @@
 
 import numpy as np
 import copy
+from typing import NamedTuple
 import pyofn.ofnumber as ofn
 import matplotlib.pyplot as plt
 from scipy import signal
@@ -618,3 +619,53 @@ def amplitude_order(x):
     except Exception:
         # Fallback jeśli sygnał jest stały lub zbyt krótki
         return True
+
+# ---------------------------------------------------------------------------
+# Wsadowa konstrukcja Empirical OFC (wiele dni naraz, bez obiektów Branch)
+# ---------------------------------------------------------------------------
+
+_BATCH_DEFAULTS = {
+    'wtype': 'clear',          # 'clear' | 'count' | 'volume' | 'time' | 'lt' | 'et' | lista (iloczyn wag)
+    'param_s': 'mix_average',  # jak w OFCandle
+    'param_c': 'std',          # 'none' | 'std' | 'iqr' | 'volatility'
+    'c_mult': 1.0,             # C = c_mult * (wybrana skala), np. 2.0 dla C = 2 std
+    'winsor': None,            # None albo q z (0, 0.5): ceny przycinane do ważonych kwantyli q i 1 - q
+    'dim': 11,
+    'domain_x': None,
+    'order': None,             # funkcja orientacji świecy; domyślnie open_close_order
+}
+
+class EmpiricalBatch(NamedTuple):
+    """Wynik `empirical_batch`.
+
+    ofc  : (N, 2, dim) gałęzie [f, g] na siatce domain_x (współrzędne wg `coords`)
+    s    : (N, 2) parametry (S1, S2)
+    c    : (N, 2) poszerzenie nośnika (C1, C2)
+    ab   : (N, 2) pola (A, B) jak w compute_params_ab_weighted
+    long : (N,) orientacja świecy (True = long, wg params['order'])
+    domain_x : (dim,) siatka poziomów
+    """
+    ofc: np.ndarray
+    s: np.ndarray
+    c: np.ndarray
+    ab: np.ndarray
+    long: np.ndarray
+    domain_x: np.ndarray
+
+
+def _batch_params(params):
+    p = dict(_BATCH_DEFAULTS)
+    if params:
+        unknown = set(params) - set(_BATCH_DEFAULTS)
+        if unknown:
+            raise ValueError(f'nieznane parametry: {sorted(unknown)}')
+        p.update(params)
+    if p['domain_x'] is None:
+        p['domain_x'] = np.linspace(0.0, 1.0, p['dim'])
+    p['domain_x'] = np.asarray(p['domain_x'], dtype=float)
+    p['dim'] = p['domain_x'].size
+    if p['order'] is None:
+        p['order'] = open_close_order
+    if p['winsor'] is not None and not (0.0 < p['winsor'] < 0.5):
+        raise ValueError('winsor musi należeć do (0, 0.5)')
+    return p
