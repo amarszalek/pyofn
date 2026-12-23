@@ -705,3 +705,54 @@ def _batch_weights(price, volume, time, t_end, wtype):
     if wtype == 'volume' and volume is None:
         raise ValueError("wtype='volume' wymaga pola 'volume' w danych dnia")
     return compute_weights(price, volume, wtype)
+
+
+def _weighted_scale_iqr(values, weights):
+    q25, q75 = weighted_percentile_interp(values, weights, np.array([0.25, 0.75]))
+    return (q75 - q25) / 1.349
+
+
+def _branch_quantiles(vals, ws, tail, tail_w, levels):
+    """Ważone kwantyle zbioru {vals} ∪ {tail}; punkty o wadze <= 0 pomijane (np. transakcje
+    w tej samej chwili przy wagach czasowych). Zbiór pusty po odfiltrowaniu → stała `tail`."""
+    keep = ws > 0
+    if not keep.all():
+        vals, ws = vals[keep], ws[keep]
+    vals = np.append(vals, tail)
+    ws = np.append(ws, tail_w)
+    return weighted_percentile_interp(vals, ws, levels)
+
+
+def _empirical_one(bid, spread, w, prm):
+    """Rdzeń Empirical OFC dla jednego dnia. Zwraca (lower, upper, s1, s2, c1, c2, a, b),
+    lower: kwantyle zbioru dolnego na poziomach domain_x (od min - C1 do S1);
+    upper: kwantyle zbioru górnego na poziomach domain_x (od S2 do max + C2), przed odwróceniem."""
+    ask = bid + spread
+    s1, s2 = compute_params_s(bid, spread, w, prm['param_s'])
+    pc = prm['param_c']
+    if pc == 'iqr':
+        c1, c2 = _weighted_scale_iqr(bid, w), _weighted_scale_iqr(ask, w)
+    else:
+        c1, c2 = compute_params_c(bid, spread, w, pc)
+    k = prm['c_mult']
+    c1, c2 = k * c1, k * c2
+    a, b = compute_params_ab_weighted(bid, spread, w, s1, s2)
+
+    x = prm['domain_x']
+    pos = w > 0
+    # waga ogona: średnia wag dodatnich (przy wagach > 0 = np.mean(weights) jak w compute_empirical);
+    # transakcje o wadze 0 nie zmieniają konstrukcji poza nośnikiem (min/max ze wszystkich transakcji)
+    wm = np.mean(w[pos]) if pos.any() and not pos.all() else np.mean(w)
+    m1 = bid <= s1
+    if m1.any():
+        lower = _branch_quantiles(bid[m1], w[m1], np.min(bid) - c1, wm, x)
+    else:  # jak w compute_empirical: brak punktów → gałąź stała
+        lower = np.full(x.size, s1)
+    m2 = ask >= s2
+    if m2.any():
+        upper = _branch_quantiles(ask[m2], w[m2], np.max(ask) + c2, wm, x)
+    else:
+        upper = np.full(x.size, s2)
+    lower[-1] = s1   # jądro: x = 1 gałęzi dolnej
+    upper[0] = s2    # jądro: po odwróceniu trafia na x = 1 gałęzi górnej (jak w compute_empirical)
+    return lower, upper, s1, s2, c1, c2, a, b
