@@ -756,3 +756,46 @@ def _empirical_one(bid, spread, w, prm):
     lower[-1] = s1   # jądro: x = 1 gałęzi dolnej
     upper[0] = s2    # jądro: po odwróceniu trafia na x = 1 gałęzi górnej (jak w compute_empirical)
     return lower, upper, s1, s2, c1, c2, a, b
+
+
+def _day_from_candles(day):
+    """Świece minutowe → ścieżka [open_1, min(low), max(high), close_1, ..., close_M]
+    (tryb zamknięć + dokładne ekstrema dnia; por. ofgarch_mv/aggregation.py).
+    Wolumen: close_j dostaje wolumen świecy j, trzy pierwsze punkty średni wolumen świecy."""
+    if isinstance(day, dict):
+        o, h, l, c = (np.asarray(day[k], dtype=float) for k in ('open', 'high', 'low', 'close'))
+        v = day.get('volume')
+    else:
+        arr = np.asarray(day, dtype=float)
+        if arr.ndim != 2 or arr.shape[1] not in (4, 5):
+            raise ValueError('świece: oczekiwano tablicy (M, 4) OHLC lub (M, 5) OHLCV')
+        o, h, l, c = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+        v = arr[:, 4] if arr.shape[1] == 5 else None
+    price = np.concatenate([o[:1], [l.min(), h.max()], c])
+    vol = None
+    if v is not None:
+        v = np.asarray(v, dtype=float)
+        vol = np.concatenate([np.full(3, v.mean()), v])
+    return {'price': price, 'volume': vol}
+
+
+def _unpack_day(day, source):
+    if source == 'candles':
+        day = _day_from_candles(day)
+    elif source != 'ticks':
+        raise ValueError("source musi być 'ticks' albo 'candles'")
+    if isinstance(day, dict):
+        price = np.asarray(day['price'], dtype=float)
+        volume = day.get('volume')
+        spread = day.get('spread')
+        time = day.get('time')
+        t_end = day.get('t_end')
+    else:
+        price = np.asarray(day, dtype=float)
+        volume = spread = time = t_end = None
+    if price.ndim != 1 or price.size == 0:
+        raise ValueError('cena dnia musi być niepustą tablicą 1-D')
+    volume = None if volume is None else np.asarray(volume, dtype=float)
+    spread = np.zeros_like(price) if spread is None else np.broadcast_to(
+        np.asarray(spread, dtype=float), price.shape)
+    return price, volume, spread, time, t_end
