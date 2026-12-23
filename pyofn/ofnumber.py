@@ -734,6 +734,39 @@ def expected(ofn):
     return trapz(y, x)
 
 
+def _branches_xy(F, G, x):
+    F = np.asarray(F, dtype=float)
+    G = np.asarray(G, dtype=float)
+    if F.shape != G.shape:
+        raise ValueError('F i G muszą mieć ten sam kształt (..., dim)')
+    x = np.linspace(0.0, 1.0, F.shape[-1]) if x is None else np.asarray(x, dtype=float)
+    if x.shape != (F.shape[-1],):
+        raise ValueError('x musi mieć długość dim')
+    return F, G, x
+
+
+def scog_array(F, G, x=None, alpha=0.5):
+    """Wektorowy odpowiednik scog: F, G o kształcie (..., dim) → (...).
+    Całkowanie trapezami jak w scog. Gdy f == g w całości: f[0] dla liczby stałej,
+    NaN w pozostałych przypadkach (scog zwraca wtedy None)."""
+    F, G, x = _branches_xy(F, G, x)
+    y2 = np.abs(G - F)
+    y1 = (alpha * F + (1.0 - alpha) * G) * y2
+    num = trapz(y1, x, axis=-1)
+    den = trapz(y2, x, axis=-1)
+    eq = np.all(F == G, axis=-1)
+    const = eq & (F.max(axis=-1) == F.min(axis=-1))
+    with np.errstate(invalid='ignore', divide='ignore'):
+        val = num / np.where(eq, 1.0, den)
+    return np.where(eq, np.where(const, F[..., 0], np.nan), val)
+
+
+def expected_array(F, G, x=None):
+    """Wektorowy odpowiednik expected: F, G o kształcie (..., dim) → (...)."""
+    F, G, x = _branches_xy(F, G, x)
+    return trapz(0.5 * (F + G), x, axis=-1)
+
+
 def fabs(ofn):
     res = ofn.copy()
     res.branch_f = Branch(np.abs(res.branch_f.fvalue_y), domain_x=res.domain_x)
