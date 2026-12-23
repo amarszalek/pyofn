@@ -799,3 +799,95 @@ def _unpack_day(day, source):
     spread = np.zeros_like(price) if spread is None else np.broadcast_to(
         np.asarray(spread, dtype=float), price.shape)
     return price, volume, spread, time, t_end
+
+
+def _empirical_chunk(days, prm, source, coords, offset=0):
+    n, dim = len(days), prm['dim']
+    out = np.empty((n, 2, dim))
+    s = np.empty((n, 2))
+    c = np.empty((n, 2))
+    ab = np.empty((n, 2))
+    lg = np.empty(n, dtype=bool)
+    for i, day in enumerate(days):
+        try:
+            price, volume, spread, time, t_end = _unpack_day(day, source)
+            for name, arr in (('cena', price), ('spread', spread), ('wolumen', volume),
+                              ('czas', time)):
+                if arr is not None and not np.all(np.isfinite(np.asarray(arr, dtype=float))):
+                    raise ValueError(f'nieskończone lub brakujące wartości: {name}')
+            w = _batch_weights(price, volume, time, t_end, prm['wtype'])
+            long = bool(prm['order'](price))
+            if prm['winsor'] is not None:
+                q = prm['winsor']
+                lo, hi = weighted_percentile_interp(price, w, np.array([q, 1.0 - q]))
+                price = np.clip(price, lo, hi)
+            lower, upper, s1, s2, c1, c2, a, b = _empirical_one(price, spread, w, prm)
+        except Exception as e:
+            e.add_note(f'empirical_batch: dzień o indeksie {offset + i}')
+            raise
+        rev = upper[::-1]
+        if coords == 'canonical' or long:
+            out[i, 0], out[i, 1] = lower, rev
+        else:
+            out[i, 0], out[i, 1] = rev, lower
+        s[i] = s1, s2
+        c[i] = c1, c2
+        ab[i] = a, b
+        lg[i] = long
+    return out, s, c, ab, lg
+
+
+def empirical_batch(days, params=None, n_jobs=1, source='ticks', coords='oriented'):
+    """
+    Empirical OFC dla wielu dni naraz.
+
+    days : sekwencja dni. Dla source='ticks' dzień to tablica cen 1-D albo słownik
+           {'price', opcjonalnie 'volume', 'spread', 'time', 't_end'}.
+           Dla source='candles' dzień to słownik {'open', 'high', 'low', 'close', opc. 'volume'}
+           (tablice po świecach minutowych) albo tablica (M, 4|5) OHLC[V].
+    params : słownik jak w OFCandle (wtype, param_s, param_c, dim, domain_x, order) oraz
+           c_mult (C = c_mult * skala) i winsor (q). param_c dodatkowo 'iqr' (IQR/1.349).
+           wtype dodatkowo 'count' (= 'clear', liczba transakcji) i 'time' (czas obowiązywania ceny).
+    n_jobs : liczba procesów joblib (1 = bez joblib; -1 = wszystkie rdzenie).
+    coords : 'oriented' — jak OFCandle (long: f = dolna, g = górna; short: zamienione);
+             'canonical' — zawsze f = gałąź dolna (rośnie do S1), g = górna (maleje do S2),
+             orientacja w polu `long`.
+
+    Dla tych samych danych i parametrów wynik w coords='oriented' jest równy
+    OFCandle('empirical', ...) (gałęzie, param_s, param_c, param_ab).
+    """
+    if coords not in ('oriented', 'canonical'):
+        raise ValueError("coords musi być 'oriented' albo 'canonical'")
+    prm = _batch_params(params)
+    days = list(days)
+    if not days:
+        raise ValueError('brak dni')
+    if n_jobs == 1 or len(days) < 2:
+        res = _empirical_chunk(days, prm, source, coords)
+    else:
+        try:
+            from joblib import Parallel, delayed, effective_n_jobs
+        except ImportError as e:
+            raise ImportError("n_jobs != 1 wymaga joblib (pip install 'pyofn[garch]')") from e
+        k = min(effective_n_jobs(n_jobs), len(days))
+        bounds = np.linspace(0, len(days), k + 1).astype(int)
+        parts = Parallel(n_jobs=k)(
+            delayed(_empirical_chunk)(days[bounds[j]:bounds[j + 1]], prm, source, coords,
+                                      int(bounds[j]))
+            for j in range(k))
+        res = tuple(np.concatenate([p[m] for p in parts]) for m in range(5))
+    return EmpiricalBatch(*res, domain_x=prm['domain_x'])
+
+
+def days_from_flat(day_id, price, volume=None, spread=None, time=None):
+    """Dzieli płaskie tablice tików (posortowane po dniu, a w dniu po czasie) na listę dni
+    dla empirical_batch. Zwraca (etykiety_dni, lista_słowników)."""
+    day_id = np.asarray(day_id)
+    if day_id.size and np.any(day_id[1:] < day_id[:-1]):
+        raise ValueError('day_id musi być posortowane niemalejąco')
+    labels, start = np.unique(day_id, return_index=True)
+    stop = np.append(start[1:], day_id.size)
+    cols = {'price': price, 'volume': volume, 'spread': spread, 'time': time}
+    cols = {k: np.asarray(v) for k, v in cols.items() if v is not None}
+    days = [{k: v[a:b] for k, v in cols.items()} for a, b in zip(start, stop)]
+    return labels, days
