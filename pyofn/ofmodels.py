@@ -42,17 +42,62 @@ class OFSeries(object):
         # Wynik: (N, 2, Dim)
         return np.array([ofn.to_array(include_domain=False) for ofn in self.values])
 
+    @classmethod
+    def from_numpy_3d(cls, arr, domain_x=None):
+        """
+        Tworzy OFSeries z tablicy (N, 2, dim): arr[:, 0] = gałąź f, arr[:, 1] = gałąź g.
+        domain_x : (dim,) wspólna dziedzina; domyślnie linspace(0, 1, dim).
+        """
+        arr = np.asarray(arr, dtype=float)
+        if arr.ndim != 3 or arr.shape[1] != 2:
+            raise ValueError('oczekiwano tablicy o kształcie (N, 2, dim)')
+        dim = arr.shape[2]
+        dom = np.linspace(0.0, 1.0, dim) if domain_x is None else np.asarray(domain_x, dtype=float)
+        if dom.shape != (dim,):
+            raise ValueError('domain_x musi mieć długość dim')
+        return cls([OFNumber(arr[i, 0].copy(), arr[i, 1].copy(), domain_x=dom)
+                    for i in range(arr.shape[0])])
+
     def _from_numpy_3d(self, data_3d):
         """
-        Rekonstruuje OFSeries z macierzy 3D (N, 2, Dim).
+        Rekonstruuje OFSeries z macierzy 3D (N, 2, Dim) z dziedziną tego szeregu.
         """
-        dom = self._common_domain
-        new_ofns = []
-        for i in range(data_3d.shape[0]):
-            f_vals = data_3d[i, 0, :]
-            g_vals = data_3d[i, 1, :]
-            new_ofns.append(OFNumber(f_vals, g_vals, domain_x=dom))
-        return OFSeries(new_ofns)
+        return OFSeries.from_numpy_3d(data_3d, domain_x=self._common_domain)
+
+    def orientation(self, by='support'):
+        """
+        Orientacja każdej liczby: +1 (long, f poniżej g), -1 (short), 0 (nierozstrzygnięta).
+        by='support' porównuje f(0) i g(0) (jak OFNumber.order(proper=True)),
+        by='kernel' porównuje f(1) i g(1).
+        Dla OFC z orientacją ustaloną z otwarcia/zamknięcia wynik 0 oznacza świecę zdegenerowaną
+        (np. stała cena przy C = 0) — wtedy orientacji nie da się odczytać z samej liczby.
+        """
+        if len(self) == 0:
+            return np.array([], dtype=int)
+        data = self.to_numpy_3d()
+        j = {'support': 0, 'kernel': -1}.get(by)
+        if j is None:
+            raise ValueError("by musi być 'support' albo 'kernel'")
+        return np.sign(data[:, 1, j] - data[:, 0, j]).astype(int)
+
+    def to_matrix(self, coords='oriented', by='support'):
+        """
+        Macierz (N, 2*dim) = [f | g].
+        coords='oriented'  — gałęzie tak, jak są zapisane (współrzędne skierowane);
+        coords='canonical' — dla liczb o orientacji -1 gałęzie zamienione, tak aby f była
+                             gałęzią dolną (rosnącą), a g górną (malejącą); orientację
+                             zwraca orientation(by).
+        """
+        data = self.to_numpy_3d()
+        if len(self) == 0:
+            return np.empty((0, 0))
+        if coords == 'canonical':
+            neg = self.orientation(by=by) < 0
+            data = data.copy()
+            data[neg] = data[neg][:, ::-1]
+        elif coords != 'oriented':
+            raise ValueError("coords musi być 'oriented' albo 'canonical'")
+        return data.reshape(data.shape[0], -1)
 
     def mean_fuzzy(self):
         """Oblicza średnią rozmytą (OFN) całego szeregu."""
