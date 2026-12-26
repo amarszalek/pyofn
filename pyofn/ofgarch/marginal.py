@@ -317,45 +317,45 @@ class NodeGARCH:
         return self.forecast_path(y, coefs, h, h0)[-1]
 
         # -- estymacja --
-        def fit(self, y, starts=STARTS):
-            y = self._check(y)
-            T, d = y.shape
-            B = self.basis_matrix(d)
-            q = B.shape[1]
-            if T <= 2 * q:
-                raise ValueError('za krótka próba')
-            y2 = y ** 2
-            m = y2.mean(0)
-            if np.any(m <= 0):
-                raise ValueError(f'węzły stale równe zero: {np.flatnonzero(m <= 0).tolist()}')
-            tau, free = np.log(m), not self.variance_targeting
-            prob = _Problem(y2, B, self.driver)
-            const = np.zeros(q)  # logit = stała we wszystkich węzłach
-            const[[0, self.deg + 1] if self.param == 'functional' else slice(None)] = 1
+    def fit(self, y, starts=STARTS):
+        y = self._check(y)
+        T, d = y.shape
+        B = self.basis_matrix(d)
+        q = B.shape[1]
+        if T <= 2 * q:
+            raise ValueError('za krótka próba')
+        y2 = y ** 2
+        m = y2.mean(0)
+        if np.any(m <= 0):
+            raise ValueError(f'węzły stale równe zero: {np.flatnonzero(m <= 0).tolist()}')
+        tau, free = np.log(m), not self.variance_targeting
+        prob = _Problem(y2, B, self.driver)
+        const = np.zeros(q)  # logit = stała we wszystkich węzłach
+        const[[0, self.deg + 1] if self.param == 'functional' else slice(None)] = 1
 
-            if self.param == 'pointwise' and (self.driver == 'own' or not free):
-                # cel jest sumą po węzłach -> d małych zadań, jak w artykule
-                zf = None if self.driver == 'own' else (y2 / m).mean(1, keepdims=True)
-                v = np.empty(3 * d)
-                gmax = 0.0
-                for k in range(d):
-                    sub = _Problem(y2[:, [k]], np.ones((1, 1)), 'own', zf)
-                    st = [np.r_[s, tau[k]] if free else np.array(s) for s in starts]
-                    vk, _, gk = _maximize(sub, tau[[k]], free, st)
-                    v[[k, d + k]] = vk[:2]
-                    v[2 * d + k] = vk[2] if free else tau[k]
-                    gmax = max(gmax, gk)
-            else:
-                st = [np.concatenate([s[0] * const, s[1] * const] + ([tau] if free else []))
-                      for s in starts]
-                v, _, gmax = _maximize(prob, tau, free, st)
-                if not free:
-                    v = np.concatenate([v, tau])
-            res = NodeGARCHResult(self, y, v, prob, gmax)
-            if not res.converged:
-                warnings.warn(f'NodeGARCH.fit: gradient {gmax:.1e} (na obserwację) w punkcie końcowym',
-                              RuntimeWarning, stacklevel=2)
-            return res
+        if self.param == 'pointwise' and (self.driver == 'own' or not free):
+            # cel jest sumą po węzłach -> d małych zadań, jak w artykule
+            zf = None if self.driver == 'own' else (y2 / m).mean(1, keepdims=True)
+            v = np.empty(3 * d)
+            gmax = 0.0
+            for k in range(d):
+                sub = _Problem(y2[:, [k]], np.ones((1, 1)), 'own', zf)
+                st = [np.r_[s, tau[k]] if free else np.array(s) for s in starts]
+                vk, _, gk = _maximize(sub, tau[[k]], free, st)
+                v[[k, d + k]] = vk[:2]
+                v[2 * d + k] = vk[2] if free else tau[k]
+                gmax = max(gmax, gk)
+        else:
+            st = [np.concatenate([s[0] * const, s[1] * const] + ([tau] if free else []))
+                for s in starts]
+            v, _, gmax = _maximize(prob, tau, free, st)
+            if not free:
+                v = np.concatenate([v, tau])
+        res = NodeGARCHResult(self, y, v, prob, gmax)
+        if not res.converged:
+            warnings.warn(f'NodeGARCH.fit: gradient {gmax:.1e} (na obserwację) w punkcie końcowym',
+                          RuntimeWarning, stacklevel=2)
+        return res
 
 
 # ---------------------------------------------------------------------------
