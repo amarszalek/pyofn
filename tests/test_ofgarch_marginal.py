@@ -33,6 +33,35 @@ def y():
     return simulate(FUN1.coefs(THETA, M), 800, np.random.default_rng(0), corr_chol(10))
 
 
+# -- pakiet arch ------------------------------------------------------------
+def test_jeden_wezel_loglik_jak_arch():
+    arch = pytest.importorskip('arch')
+    rng = np.random.default_rng(1)
+    c = NodeCoefs(0.05, 0.08, 0.9)
+    r = simulate(c, 1500, rng, np.eye(1))[:, 0]
+    am = arch.arch_model(r, mean='Zero', vol='GARCH', p=1, q=1, rescale=False)
+    m1 = NodeGARCH(param='crisp')
+    for om, a, b in [(0.05, 0.08, 0.9), (0.2, 0.2, 0.6), (0.01, 0.03, 0.965)]:
+        ref = am.fix([om, a, b])
+        # arch startuje z h_0 = omega + (alpha + beta) * backcast
+        h0 = om + (a + b) * am.volatility.backcast(r)
+        cc = NodeCoefs(om, a, b)
+        assert m1.loglik(r, cc, h0=h0) == pytest.approx(ref.loglikelihood, rel=1e-12)
+        np.testing.assert_allclose(m1.filter(r, cc, h0=h0)[:-1, 0],
+                                   ref.conditional_volatility ** 2, rtol=1e-10)
+
+
+def test_jeden_wezel_estymacja_jak_arch():
+    """Bez celowania w wariancję: te same oceny (różni się tylko h_0)."""
+    arch = pytest.importorskip('arch')
+    r = simulate(NodeCoefs(0.1, 0.1, 0.85), 3000, np.random.default_rng(2), np.eye(1))[:, 0]
+    ref = arch.arch_model(r, mean='Zero', vol='GARCH', rescale=False).fit(disp='off')
+    f = NodeGARCH(param='crisp', variance_targeting=False).fit(r)
+    c = f.coefs
+    est = np.array([c.omega[0], c.alpha[0], c.beta[0]])
+    assert np.all(np.abs(est - ref.params.to_numpy()) < 0.1 * ref.std_err.to_numpy())
+
+
 # -- gradient i hesjan ------------------------------------------------------
 @pytest.mark.parametrize('driver', ['own', 'pooled'])
 @pytest.mark.parametrize('param', ['pointwise', 'functional', 'crisp'])
@@ -59,3 +88,43 @@ def test_gradient_analityczny(y, param, driver):
     ei, ej = s * np.eye(v.size)[[i, j]]
     num = (ll(v + ei + ej) - ll(v + ei - ej) - ll(v - ei + ej) + ll(v - ei - ej)) / (4 * s ** 2)
     assert H[i, j] == pytest.approx(num, rel=1e-3, abs=1e-2)
+
+
+# -- estymacja --------------------------------------------------------------
+@pytest.mark.parametrize('driver', ['own', 'pooled'])
+@pytest.mark.parametrize('vt', [True, False])
+def test_zagniezdzenie_modeli(y, driver, vt):
+    """crisp w functional w pointwise: log-wiarygodność nie może maleć."""
+    ll = []
+    for param, deg in (('crisp', 0), ('functional', 0), ('functional', 2), ('functional', 4), ('pointwise', 0)):
+        f = NodeGARCH(LAY, param, deg, driver=driver, variance_targeting=vt).fit(y)
+        assert f.converged
+        ll.append(f.loglik())
+    assert np.all(np.diff(ll) >= -1e-3)
+    assert ll[3] == pytest.approx(ll[4], abs=1e-2)           # deg = n - 1 to ta sama klasa
+    if not vt:
+        assert ll[0] >= NodeGARCH(LAY, 'crisp', driver=driver).fit(y).loglik()
+
+
+def test_punktowy_to_osobne_dopasowania(y):
+    f = NodeGARCH(LAY, 'pointwise').fit(y)
+    for k in (0, 7):
+        g = NodeGARCH(param='crisp').fit(y[:, k])
+        assert f.coefs.alpha[k] == pytest.approx(g.coefs.alpha[0], rel=1e-5)
+        assert f.coefs.beta[k] == pytest.approx(g.coefs.beta[0], rel=1e-5)
+
+
+# -- prognozy i API ---------------------------------------------------------
+@pytest.mark.parametrize('driver', ['own', 'pooled'])
+def test_prognoza_zgodna_z_filtrem(y, driver):
+    """Prognoza 2 kroki naprzód = filtr na próbie przedłużonej o y^2 = h (E_t u = E_t h)."""
+    mod = NodeGARCH(LAY, driver=driver)
+    c = FUN1.coefs(THETA, M)
+    P = mod.forecast_path(y, c, 300)
+    h = mod.filter(y, c)
+    np.testing.assert_allclose(P[:, 0], h[1:])
+    np.testing.assert_allclose(P[-1], mod.forecast(y, c, 300))
+    y2 = np.vstack([y, np.sqrt(h[-1])])
+    np.testing.assert_allclose(P[-1, 1], mod.filter(y2, c)[-1], rtol=1e-12)
+    if driver == 'own':
+        np.testing.assert_allclose(P[-1, -1], c.m, rtol=1e-6)  # powrót do średniej

@@ -1,2 +1,2 @@
 from .layout import OFCLayout
-from .marginal import NodeCoefs, NodeGARCH
+from .marginal import NodeCoefs, NodeGARCH, NodeGARCHResult

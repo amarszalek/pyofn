@@ -18,10 +18,12 @@ Gradient jest analityczny; hesjan to różnice centralne gradientu analitycznego
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import warnings
+from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.polynomial import legendre
+from scipy.optimize import minimize
 from scipy.signal import lfilter
 from scipy.special import expit
 
@@ -32,7 +34,8 @@ from .layout import OFCLayout
 LOG2PI = np.log(2 * np.pi)
 PARAMS = ('pointwise', 'functional', 'crisp')
 DRIVERS = ('own', 'pooled')
-
+STARTS = ((3.0, -2.2), (4.5, -3.0), (1.5, -1.0))     # (logit rho, logit pi)
+BOUND = 15.0
 
 # ---------------------------------------------------------------------------
 # Rekurencje
@@ -178,6 +181,30 @@ class _Problem:
         return 0.5 * (H + H.T)
 
 
+def _maximize(prob, tau, free_tau, starts, offset=None, N=None):
+    """Maksymalizacja po v = offset + N phi (domyślnie bez ograniczeń liniowych)."""
+    q, T = prob.q, prob.T
+    k = 2 * q + (prob.d if free_tau else 0)
+    offset = np.zeros(k) if offset is None else offset
+    N = np.eye(k) if N is None else N
+
+    def f(phi):
+        v = offset + N @ phi
+        ll, g = prob.grad(v if free_tau else np.concatenate([v, tau]), free_tau)
+        if not np.isfinite(ll):
+            return 1e10, np.zeros_like(phi)
+        return -ll / T, -(N.T @ g) / T
+
+    best = None
+    for s in starts:
+        r = minimize(f, s, jac=True, method='L-BFGS-B', bounds=[(-2 * BOUND, 2 * BOUND)] * len(s),
+                     options=dict(maxiter=2000, maxfun=5000, ftol=1e-13, gtol=1e-7))
+        if best is None or r.fun < best.fun:
+            best = r
+    gmax = float(np.max(np.abs(best.jac), initial=0.0))
+    return offset + N @ best.x, -best.fun * T, gmax
+
+
 # ---------------------------------------------------------------------------
 # Model
 # ---------------------------------------------------------------------------
@@ -288,3 +315,91 @@ class NodeGARCH:
     def forecast(self, y, coefs, h, h0=None):
         """(h, d): prognozy drugich momentów na 1..h kroków po ostatniej obserwacji."""
         return self.forecast_path(y, coefs, h, h0)[-1]
+
+        # -- estymacja --
+        def fit(self, y, starts=STARTS):
+            y = self._check(y)
+            T, d = y.shape
+            B = self.basis_matrix(d)
+            q = B.shape[1]
+            if T <= 2 * q:
+                raise ValueError('za krótka próba')
+            y2 = y ** 2
+            m = y2.mean(0)
+            if np.any(m <= 0):
+                raise ValueError(f'węzły stale równe zero: {np.flatnonzero(m <= 0).tolist()}')
+            tau, free = np.log(m), not self.variance_targeting
+            prob = _Problem(y2, B, self.driver)
+            const = np.zeros(q)  # logit = stała we wszystkich węzłach
+            const[[0, self.deg + 1] if self.param == 'functional' else slice(None)] = 1
+
+            if self.param == 'pointwise' and (self.driver == 'own' or not free):
+                # cel jest sumą po węzłach -> d małych zadań, jak w artykule
+                zf = None if self.driver == 'own' else (y2 / m).mean(1, keepdims=True)
+                v = np.empty(3 * d)
+                gmax = 0.0
+                for k in range(d):
+                    sub = _Problem(y2[:, [k]], np.ones((1, 1)), 'own', zf)
+                    st = [np.r_[s, tau[k]] if free else np.array(s) for s in starts]
+                    vk, _, gk = _maximize(sub, tau[[k]], free, st)
+                    v[[k, d + k]] = vk[:2]
+                    v[2 * d + k] = vk[2] if free else tau[k]
+                    gmax = max(gmax, gk)
+            else:
+                st = [np.concatenate([s[0] * const, s[1] * const] + ([tau] if free else []))
+                      for s in starts]
+                v, _, gmax = _maximize(prob, tau, free, st)
+                if not free:
+                    v = np.concatenate([v, tau])
+            res = NodeGARCHResult(self, y, v, prob, gmax)
+            if not res.converged:
+                warnings.warn(f'NodeGARCH.fit: gradient {gmax:.1e} (na obserwację) w punkcie końcowym',
+                              RuntimeWarning, stacklevel=2)
+            return res
+
+
+# ---------------------------------------------------------------------------
+# Wynik
+# ---------------------------------------------------------------------------
+@dataclass
+class NodeGARCHResult:
+    """Dopasowany model. `params` to theta = (theta_rho, theta_pi), a bez celowania w wariancję
+    dodatkowo log m węzłów."""
+    model: NodeGARCH
+    y: np.ndarray
+    v: np.ndarray
+    _prob: _Problem = field(repr=False)
+    grad_max: float = 0.0
+    _cache: dict = field(default_factory=dict, repr=False)
+
+    @property
+    def q(self):
+        return self._prob.q
+
+    @property
+    def params(self):
+        return self.v[:2 * self.q] if self.model.variance_targeting else self.v
+
+    @property
+    def m(self):
+        return np.exp(self.v[2 * self.q:])
+
+    @property
+    def coefs(self):
+        return self.model.coefs(self.v[:2 * self.q], self.m)
+
+    @property
+    def converged(self):
+        return self.grad_max < 1e-4
+
+    def filter(self, y=None):
+        return self.model.filter(self.y if y is None else y, self.coefs)
+
+    def loglik(self, y=None, per_node=False):
+        return self.model.loglik(self.y if y is None else y, self.coefs, per_node=per_node)
+
+    def forecast(self, h, y=None):
+        return self.model.forecast(self.y if y is None else y, self.coefs, h)
+
+    def forecast_path(self, h, y=None):
+        return self.model.forecast_path(self.y if y is None else y, self.coefs, h)

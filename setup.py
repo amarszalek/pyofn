@@ -26,7 +26,7 @@ setup(
     extras_require={
         "vae": ["tensorflow>=2.15"],
         "garch": ["joblib>=1.3"],
-        "test": ["pytest>=7"],
+        "test": ["pytest>=7", "arch>=6"],
     },
     classifiers=[
         "Programming Language :: Python :: 3.11",
