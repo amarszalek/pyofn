@@ -26,6 +26,7 @@ from numpy.polynomial import legendre
 from scipy.optimize import minimize
 from scipy.signal import lfilter
 from scipy.special import expit
+from scipy.stats import chi2
 
 from pyofn.ofnumber import OFNumber
 
@@ -36,6 +37,7 @@ PARAMS = ('pointwise', 'functional', 'crisp')
 DRIVERS = ('own', 'pooled')
 STARTS = ((3.0, -2.2), (4.5, -3.0), (1.5, -1.0))     # (logit rho, logit pi)
 BOUND = 15.0
+COV_KINDS = ('sandwich', 'plugin', 'naive')
 
 # ---------------------------------------------------------------------------
 # Rekurencje
@@ -316,7 +318,7 @@ class NodeGARCH:
         """(h, d): prognozy drugich momentów na 1..h kroków po ostatniej obserwacji."""
         return self.forecast_path(y, coefs, h, h0)[-1]
 
-        # -- estymacja --
+    # -- estymacja --
     def fit(self, y, starts=STARTS):
         y = self._check(y)
         T, d = y.shape
@@ -403,3 +405,71 @@ class NodeGARCHResult:
 
     def forecast_path(self, h, y=None):
         return self.model.forecast_path(self.y if y is None else y, self.coefs, h)
+
+    # -- wnioskowanie --
+    def _hessian(self):
+        if 'H' not in self._cache:
+            self._cache['H'] = self._prob.hessian(self.v)
+        return self._cache['H']
+
+    def _bread(self):
+        """Odwrotność J = -(hesjan sumy log-wiarygodności) po estymowanych parametrach."""
+        p = self.params.size
+        J = -self._hessian()[:p, :p]
+        if np.linalg.eigvalsh(J)[0] <= 0:
+            warnings.warn('hesjan nie jest ujemnie określony: kowariancja niewiarygodna '
+                          '(parametr na brzegu albo słabo identyfikowany)', RuntimeWarning, stacklevel=3)
+        return np.linalg.inv(J)
+
+    def _target_influence(self):
+        """(T, d): przyczynki do log m_hat - log m. Średnia y^2 jest skorelowana w czasie, ale
+        z równania GARCH m_hat/m - 1 = A * mean_t(v_t) + O(1/T), v = (y^2 - h)/m, a v_t to
+        przyrosty martyngałowe, więc nie trzeba HAC."""
+        c = self.coefs
+        v = (self.y ** 2 - self.filter()[:-1]) / c.m
+        if self.model.driver == 'own':
+            return v * (1 - c.beta) / (1 - c.rho)
+        d = v.shape[1]
+        return np.linalg.solve(np.eye(d) - np.outer(c.alpha / (1 - c.beta), np.ones(d) / d), v.T).T
+
+    def cov(self, kind='sandwich'):
+        """
+        Kowariancja `params`:
+        'sandwich' - J^-1 K J^-1 z wyników zsumowanych po węzłach; przy celowaniu w wariancję
+                     K uwzględnia też błąd estymacji m (wymaga skończonego E y^4);
+        'plugin'   - jak wyżej, ale m traktowane jak znane (kod referencyjny ofgarch_mv);
+        'naive'    - m znane i węzły traktowane jak niezależne.
+        """
+        if kind not in COV_KINDS:
+            raise ValueError(f'kind musi być jednym z {COV_KINDS}')
+        if kind not in self._cache:
+            vt = self.model.variance_targeting
+            S = self._prob.node_scores(self.v, not vt)
+            if kind == 'naive':
+                X = S.reshape(-1, S.shape[2])
+            else:
+                X = S.sum(1)
+                if vt and kind == 'sandwich':
+                    p = X.shape[1]
+                    X = X + self._target_influence() @ self._hessian()[p:, :p] / X.shape[0]
+            Ji = self._bread()
+            self._cache[kind] = Ji @ (X.T @ X) @ Ji
+        return self._cache[kind].copy()
+
+    def se(self, kind='sandwich'):
+        return np.sqrt(np.diag(self.cov(kind)))
+
+    def wald(self, R, r=None, kind='sandwich'):
+        """Test Walda H0: R params = r. R może obejmować samą dynamikę (2q kolumn)."""
+        R = np.atleast_2d(np.asarray(R, dtype=float))
+        p = self.params.size
+        if R.shape[1] == 2 * self.q < p:
+            R = np.hstack([R, np.zeros((R.shape[0], p - R.shape[1]))])
+        if R.shape[1] != p:
+            raise ValueError(f'R musi mieć {p} kolumn')
+        df = np.linalg.matrix_rank(R)
+        if df < R.shape[0]:
+            raise ValueError('wiersze R są liniowo zależne')
+        g = R @ self.params - (0 if r is None else np.asarray(r, dtype=float))
+        W = float(g @ np.linalg.solve(R @ self.cov(kind) @ R.T, g))
+        return dict(W=W, df=int(df), p=float(chi2.sf(W, df)))

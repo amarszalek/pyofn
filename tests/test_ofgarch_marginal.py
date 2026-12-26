@@ -60,6 +60,12 @@ def test_jeden_wezel_estymacja_jak_arch():
     c = f.coefs
     est = np.array([c.omega[0], c.alpha[0], c.beta[0]])
     assert np.all(np.abs(est - ref.params.to_numpy()) < 0.1 * ref.std_err.to_numpy())
+    # metoda delta: (logit rho, logit pi, log m) -> (alpha, beta)
+    rho, pi = c.rho[0], c.pi[0]
+    D = np.array([[pi * rho * (1 - rho), rho * pi * (1 - pi), 0],
+                  [(1 - pi) * rho * (1 - rho), -rho * pi * (1 - pi), 0]])
+    se = np.sqrt(np.diag(D @ f.cov() @ D.T))
+    np.testing.assert_allclose(se, ref.std_err.to_numpy()[1:], rtol=0.1)
 
 
 # -- gradient i hesjan ------------------------------------------------------
@@ -112,6 +118,64 @@ def test_punktowy_to_osobne_dopasowania(y):
         g = NodeGARCH(param='crisp').fit(y[:, k])
         assert f.coefs.alpha[k] == pytest.approx(g.coefs.alpha[0], rel=1e-5)
         assert f.coefs.beta[k] == pytest.approx(g.coefs.beta[0], rel=1e-5)
+
+
+@pytest.mark.parametrize('vt', [True, False])
+def test_rownowaznosc_skali(y, vt):
+    """y -> s*y zmienia tylko omega (przez s^2); alpha, beta i błędy bez zmian."""
+    a = NodeGARCH(LAY, variance_targeting=vt).fit(y)
+    b = NodeGARCH(LAY, variance_targeting=vt).fit(0.01 * y)
+    np.testing.assert_allclose(b.coefs.alpha, a.coefs.alpha, rtol=1e-3)
+    np.testing.assert_allclose(b.coefs.omega, 1e-4 * a.coefs.omega, rtol=1e-3)
+    np.testing.assert_allclose(b.se()[:12], a.se()[:12], rtol=1e-2)
+
+
+# -- wnioskowanie -----------------------------------------------------------
+def test_pokrycie_przedzialow():
+    """Mała wersja recovery.py: węzły silnie zależne, znane parametry. Sprawdza też, że błędy
+    naiwne zawodzą (gdyby nie zawodziły, test nie odróżniałby kanapki od wersji naiwnej)."""
+    rng = np.random.default_rng(4)
+    c, L, R = FUN1.coefs(THETA, M), corr_chol(10), 100
+    hit = {'sandwich': [], 'naive': []}
+    est = []
+    for _ in range(R):
+        f = FUN1.fit(simulate(c, 1000, rng, L), starts=[(2.0, -2.0)])
+        est.append(f.params)
+        for k in hit:
+            hit[k].append(np.abs(f.params - THETA) <= 1.96 * f.se(k))
+    s, n = np.mean(hit['sandwich'], 0), np.mean(hit['naive'], 0)
+    print('sandwich', s, 'naive', n)
+    assert 0.89 <= s[4:].mean() <= 0.99                      # logit pi
+    assert 0.88 <= s[:4].mean() <= 0.99                      # logit rho
+    assert n[[4, 6]].mean() < 0.80                           # wyrazy wolne logit pi
+    np.testing.assert_allclose(np.median(est, 0)[4:], THETA[4:], atol=0.15)
+
+
+def test_kanapka_uwzglednia_blad_m(y):
+    """Przy celowaniu w wariancję błąd m zwiększa niepewność trwałości, a wynik jest bliski
+    wspólnej estymacji m (bez celowania)."""
+    f = NodeGARCH(LAY, 'crisp').fit(y)
+    g = NodeGARCH(LAY, 'crisp', variance_targeting=False).fit(y)
+    assert f.se('sandwich')[0] > f.se('plugin')[0]
+    assert g.se()[0] == pytest.approx(f.se('sandwich')[0], rel=0.25)
+    with pytest.raises(ValueError):
+        f.cov('inne')
+
+
+def test_wald(y):
+    f = FUN1.fit(y)
+    R = np.eye(8)[[5]]
+    w = f.wald(R, [0.1])
+    assert w['W'] == pytest.approx(((f.params[5] - 0.1) / f.se()[5]) ** 2)
+    assert f.wald(np.eye(8), f.params)['p'] == pytest.approx(1)
+    # niezmienniczość względem zapisu hipotezy
+    R = np.eye(8)[[1, 3]]
+    A = np.array([[1.0, 2.0], [0.0, -3.0]])
+    assert f.wald(A @ R)['W'] == pytest.approx(f.wald(R)['W'])
+    g = NodeGARCH(LAY, deg=1, variance_targeting=False).fit(y)
+    assert g.wald(R)['W'] == pytest.approx(g.wald(np.eye(18)[[1, 3]])['W'])
+    with pytest.raises(ValueError):
+        f.wald(np.ones((2, 8)))
 
 
 # -- prognozy i API ---------------------------------------------------------
