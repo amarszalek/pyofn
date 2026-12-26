@@ -23,10 +23,11 @@ from dataclasses import dataclass, field
 
 import numpy as np
 from numpy.polynomial import legendre
-from scipy.optimize import minimize
+from scipy.linalg import null_space
+from scipy.optimize import brentq, minimize
 from scipy.signal import lfilter
 from scipy.special import expit
-from scipy.stats import chi2
+from scipy.stats import chi2, norm
 
 from pyofn.ofnumber import OFNumber
 
@@ -266,6 +267,19 @@ class NodeGARCH:
         V = legendre.legvander(2 * lay.domain_x - 1, self.deg)
         return np.block([[V, np.zeros_like(V)], [np.zeros_like(V), V]])
 
+    def param_names(self, d=None):
+        d = self.layout.d if d is None else d
+        if self.param == 'crisp':
+            s = ['']
+        elif self.param == 'functional':
+            s = [f'{b},P{j}' for b in 'fg' for j in range(self.deg + 1)]
+        elif d % 2:
+            s = [str(k) for k in range(d)]
+        else:
+            s = [f'{b},{i}' for b in 'fg' for i in range(d // 2)]
+        names = [f'logit {p}' + (f'[{i}]' if i else '') for p in ('rho', 'pi') for i in s]
+        return names if self.variance_targeting else names + [f'log m[{k}]' for k in range(d)]
+
     # -- przy zadanych współczynnikach --
     def coefs(self, theta, m):
         """theta = (theta_rho, theta_pi) i m (d,) -> NodeCoefs."""
@@ -383,6 +397,10 @@ class NodeGARCHResult:
         return self.v[:2 * self.q] if self.model.variance_targeting else self.v
 
     @property
+    def names(self):
+        return self.model.param_names(self.y.shape[1])
+
+    @property
     def m(self):
         return np.exp(self.v[2 * self.q:])
 
@@ -473,3 +491,100 @@ class NodeGARCHResult:
         g = R @ self.params - (0 if r is None else np.asarray(r, dtype=float))
         W = float(g @ np.linalg.solve(R @ self.cov(kind) @ R.T, g))
         return dict(W=W, df=int(df), p=float(chi2.sf(W, df)))
+
+    def _direction(self, target):
+        """target: ('rho'|'pi', węzeł) | indeks parametru | wektor a -> (a, czy skala logit)."""
+        p = self.params.size
+        a = np.zeros(p)
+        if isinstance(target, tuple):
+            name, k = target
+            i = {'rho': 0, 'pi': self.q}[name]
+            a[i:i + self.q] = self._prob.B[k]
+            return a, True
+        if np.ndim(target) == 0:
+            a[target] = 1
+            return a, False
+        a = np.asarray(target, dtype=float)
+        if a.shape != (p,):
+            raise ValueError(f'wektor kierunku musi mieć długość {p}')
+        return a, False
+
+    def interval(self, target, level=0.95, method='wald', kind='sandwich'):
+        """
+        Przedział ufności dla a'params. target: ('rho', k) lub ('pi', k) = trwałość / udział ARCH
+        w węźle k (wynik w skali rho / pi), indeks parametru albo wektor a (skala params).
+        method='profile': {c : 2 [l_max - l_profil(c)] <= lambda chi2_1}, gdzie
+        lambda = a'Va / a'J^-1 a koryguje to, że cel nie jest wiarygodnością. Koniec
+        przedziału bez rozwiązania w zakresie logitu +-30 to nieskończoność (rho = 0 lub 1).
+        """
+        a, logit = self._direction(target)
+        c0 = float(a @ self.params)
+        va = float(a @ self.cov(kind) @ a)
+        if method == 'wald':
+            z = norm.ppf(0.5 + level / 2)
+            lo, hi = c0 - z * np.sqrt(va), c0 + z * np.sqrt(va)
+        elif method == 'profile':
+            lo, hi = self._profile(a, c0, va, level)
+        else:
+            raise ValueError("method musi być 'wald' albo 'profile'")
+        return (float(expit(lo)), float(expit(hi))) if logit else (float(lo), float(hi))
+
+    def profile_loglik(self, target, value):
+        """max log-wiarygodności kompozytowej przy a'params = value (skala logit dla rho, pi)."""
+        a, _ = self._direction(target)
+        return self._profile_ll(a, float(value), null_space(a[None]), None)[0]
+
+    def _profile_ll(self, a, c, N, phi):
+        free = not self.model.variance_targeting
+        x0 = self.params
+        off = x0 + (c - a @ x0) * a / (a @ a)
+        starts = [np.zeros(N.shape[1])] if phi is None else [phi]
+        v, ll, _ = _maximize(self._prob, self.v[2 * self.q:], free, starts, off, N)
+        return ll, N.T @ (v - off)
+
+    def _profile(self, a, c0, va, level):
+        naive = float(a @ self._bread() @ a)
+        crit = va / naive * chi2.ppf(level, 1)
+        N = null_space(a[None])
+        tau, free = self.v[2 * self.q:], not self.model.variance_targeting
+        lmax = self._prob.grad(self.v if free else np.concatenate([self.params, tau]), free)[0]
+        ends = []
+        for sgn in (-1, 1):
+            state, memo = {'phi': None}, {c0: -crit}
+
+            def dev(c):
+                # wartości zapamiętane: ciepły start sprawia, że powtórne liczenie w tym samym
+                # punkcie mogłoby dać minimalnie inny wynik i zepsuć zmianę znaku dla brentq
+                if c not in memo:
+                    ll, state['phi'] = self._profile_ll(a, c, N, state['phi'])
+                    memo[c] = 2 * (lmax - ll) - crit
+                return memo[c]
+
+            step, prev, end = np.sqrt(va), c0, None
+            cur = c0 + sgn * step
+            while abs(cur) < 2 * BOUND:
+                if dev(cur) > 0:
+                    end = brentq(dev, *sorted((prev, cur)), xtol=1e-4)
+                    break
+                prev, step = cur, 1.5 * step
+                cur = cur + sgn * step
+            ends.append(sgn * np.inf if end is None else end)
+        return ends
+
+    def summary(self, kind='sandwich', level=0.95):
+        """Tabela tekstowa: parametry, błędy i przedziały oraz współczynniki w węzłach."""
+        z = norm.ppf(0.5 + level / 2)
+        se, c, M = self.se(kind), self.coefs, self.model
+        opis = M.param + (f' (deg={M.deg})' if M.param == 'functional' else '')
+        out = [f'NodeGARCH {opis}, bodziec {M.driver}, m: '
+               f'{"celowanie" if M.variance_targeting else "estymowane"}',
+               f'T = {self.y.shape[0]}, węzły = {self.y.shape[1]}, parametry = {self.params.size}, '
+               f'log-wiar. kompozytowa = {self.loglik():.3f}, '
+               f'zbieżność: {"tak" if self.converged else "NIE"}',
+               f'{"parametr":<18}{"ocena":>10}{"błąd":>10}{"dół":>10}{"góra":>10}   ({kind}, {level:.0%})']
+        for n, b, s in zip(self.names, self.params, se):
+            out.append(f'{n:<18}{b:>10.4f}{s:>10.4f}{b - z * s:>10.4f}{b + z * s:>10.4f}')
+        out.append(f'{"węzeł":<18}{"omega":>10}{"alpha":>10}{"beta":>10}{"rho":>10}')
+        for k in range(c.omega.size):
+            out.append(f'{k:<18}{c.omega[k]:>10.4f}{c.alpha[k]:>10.4f}{c.beta[k]:>10.4f}{c.rho[k]:>10.4f}')
+        return '\n'.join(out)

@@ -2,6 +2,7 @@
 """Testy NodeGARCH: zgodność z pakietem arch, gradienty, estymacja, wnioskowanie, prognozy."""
 import numpy as np
 import pytest
+from scipy.special import expit
 
 from pyofn.ofgarch import NodeCoefs, NodeGARCH, OFCLayout
 
@@ -178,6 +179,20 @@ def test_wald(y):
         f.wald(np.ones((2, 8)))
 
 
+def test_przedzial_profilowy(y):
+    f = FUN1.fit(y)
+    lo, hi = f.interval(('rho', 2), method='profile')
+    assert 0 < lo < f.coefs.rho[2] < hi <= 1
+    # na końcach spadek celu równa się lambda * chi2
+    a, _ = f._direction(('rho', 2))
+    lam = (a @ f.cov() @ a) / (a @ f._bread() @ a)
+    logit = np.log(lo / (1 - lo))
+    assert 2 * (f.loglik() - f.profile_loglik(('rho', 2), logit)) == pytest.approx(3.8415 * lam, rel=1e-2)
+    # dla dobrze identyfikowanego kierunku profil jest bliski przedziałowi Walda
+    p, w = f.interval(5, method='profile'), f.interval(5)
+    np.testing.assert_allclose(p, w, atol=0.35 * (w[1] - w[0]))
+
+
 # -- prognozy i API ---------------------------------------------------------
 @pytest.mark.parametrize('driver', ['own', 'pooled'])
 def test_prognoza_zgodna_z_filtrem(y, driver):
@@ -192,3 +207,28 @@ def test_prognoza_zgodna_z_filtrem(y, driver):
     np.testing.assert_allclose(P[-1, 1], mod.filter(y2, c)[-1], rtol=1e-12)
     if driver == 'own':
         np.testing.assert_allclose(P[-1, -1], c.m, rtol=1e-6)  # powrót do średniej
+
+
+def test_api_i_bledy(y):
+    f = FUN1.fit(y)
+    assert len(f.names) == f.params.size == 8
+    assert 'logit rho[f,P0]' in f.summary() and 'naive' in f.summary('naive')
+    a0, a1, b1 = f.coefs.to_ofn(LAY)
+    np.testing.assert_allclose(NodeCoefs.from_ofn(a0, a1, b1).alpha, f.coefs.alpha)
+    np.testing.assert_allclose(f.coefs.m, f.m, rtol=1e-10)
+    np.testing.assert_allclose(f.coefs.rho[:5], expit(f._prob.B[:5] @ f.params[:4]))
+    g = NodeGARCH(LAY, variance_targeting=False).fit(y)
+    assert len(g.names) == g.params.size == 22
+    for kw in (dict(param='x'), dict(driver='x'), dict(basis='x'), dict(deg=5)):
+        with pytest.raises(ValueError):
+            NodeGARCH(LAY, **kw)
+    bad = y.copy()
+    bad[3, 3] = np.nan
+    with pytest.raises(ValueError):
+        FUN1.fit(bad)
+    zero = y.copy()
+    zero[:, 1] = 0
+    with pytest.raises(ValueError, match='zero'):
+        FUN1.fit(zero)
+    with pytest.raises(ValueError):
+        NodeCoefs(0.0, 0.1, 0.8)

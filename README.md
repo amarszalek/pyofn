@@ -22,6 +22,17 @@ res = empirical_batch(days, {'wtype': 'volume', 'param_c': 'std', 'dim': 11})
 res.ofc   # (N, 2, dim) branches [f, g]; res.s, res.c, res.ab, res.long
 ```
 
+## Ordered Fuzzy GARCH: node (marginal) layer
+```python
+from pyofn.ofgarch import OFCLayout, NodeGARCH
+layout = OFCLayout(11, coords='oriented')
+Y, long = layout.to_matrix(res.ofc, res.long)          # (T, 22) + orientation bit
+fit = NodeGARCH(layout, param='functional', deg=2).fit(Y)
+print(fit.summary())                                   # sandwich standard errors
+fit.interval(('rho', 0), method='profile')             # persistence at node 0
+layout.defuzzify(fit.forecast(5))                      # crisp (CoG) forecasts, h = 1..5
+```
+
 ## Development and tests
 ```bash
 git clone https://github.com/amarszalek/pyofn.git
