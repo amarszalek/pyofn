@@ -16,11 +16,20 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from pyofn.ofmodels import OFSeries
+from pyofn.ofnumber import scog_array
 
-from .correlation import DCC, CorrFit, standardize
+from .correlation import DCC, CorrFit, gauss_logscore, standardize, to_corr
 from .layout import OFCLayout
 from .marginal import NodeGARCH, NodeGARCHResult
-from .simulate import whiten
+from .simulate import INNOVATIONS, project_monotone, simulate_paths, whiten
+
+# funkcjonały świecy: (F, G, domain_x) -> wartość po ostatniej osi
+FUNCTIONALS = {
+    'range': lambda F, G, x: G[..., 0] - F[..., 0],      # szerokość nośnika U(0) - L(0)
+    'lower': lambda F, G, x: F[..., 0],
+    'upper': lambda F, G, x: G[..., 0],
+    'scog': lambda F, G, x: scog_array(F, G, x),         # CoG świecy (nie CoG wariancji H)
+}
 
 
 class OFGARCH:
@@ -63,6 +72,10 @@ class OFGARCHResult:
     sd: np.ndarray = None
     z: np.ndarray = field(default=None, repr=False)      # wybielone reszty próby uczącej
 
+    def _need_corr(self):
+        if self.corr is None:
+            raise ValueError('model bez warstwy korelacji: dostępne tylko H i defuzzify')
+
     def _matrix(self, series, long=None):
         return self.marginal.y if series is None else self.layout.to_matrix(series, long)[0]
 
@@ -92,6 +105,32 @@ class OFGARCHResult:
         for t in range(start, T + 1):
             yield OFGARCHForecast(self, H[t - 1], None if Q is None else Q[t])
 
+    def logscore(self, series=None, long=None):
+        """(T,): gaussowska log-gęstość y_t w prognozie jednokrokowej."""
+        self._need_corr()
+        y = self._matrix(series, long)
+        h, Q = self.states(y)
+        s = np.sqrt(h[:-1])
+        D = s * self.sd
+        return gauss_logscore(y, s * self.mu, D[:, :, None] * to_corr(Q[:-1]) * D[:, None, :])
+
+    def simulate(self, T, seed=None, innov='gauss', project=False, burn=500):
+        """(T, 2n) w układzie kanonicznym: jedna długa ścieżka od stanu bezwarunkowego.
+        project=False: dokładnie model (do ponownej estymacji)."""
+        self._need_corr()
+        c = self.marginal.coefs
+        y = self._paths(c.m, self.corr.Qbar, T + burn, 1, seed, innov)[0, burn:]
+        return project_monotone(y) if project else y
+
+    def _paths(self, h1, Q1, steps, n, seed, innov):
+        if innov not in INNOVATIONS:
+            raise ValueError(f'innov musi być jednym z {INNOVATIONS}')
+        # E e^2 = 1: bez tego E y^2 z symulacji rozchodzi się z H, tym bardziej, im dalszy krok
+        k = np.sqrt(self.mu ** 2 + self.sd ** 2)
+        return simulate_paths(self.marginal.coefs, self.corr, self.mu / k, self.sd / k, h1,
+                              Q1, steps, n, np.random.default_rng(seed), self.marginal.model.driver,
+                              self.z if innov == 'bootstrap' else None)
+
 
 @dataclass
 class OFGARCHForecast:
@@ -105,3 +144,28 @@ class OFGARCHForecast:
         if method != 'scog':
             raise ValueError("dostępna metoda: 'scog'")
         return self.result.layout.defuzzify(self.H, alpha)
+
+    def sample(self, n=1000, seed=None, innov='bootstrap', project=True):
+        """(n, h, 2, n_nodes): łączne ścieżki świec w postaci kanonicznej."""
+        r = self.result
+        r._need_corr()
+        Y = r._paths(self.H[0], self.Q1, self.H.shape[0], n, seed, innov)
+        if project:
+            Y = project_monotone(Y)
+        return Y.reshape(n, self.H.shape[0], 2, r.layout.n_nodes)
+
+    def interval(self, functional='range', level=0.9, n=10000, seed=0, innov='bootstrap',
+                 project=True):
+        """
+        (h, 2): równoogonowy przedział predykcyjny funkcjonału świecy z symulacji.
+        functional : nazwa z FUNCTIONALS albo funkcja (F, G, x) -> tablica (n, h).
+        Niepewność estymacji parametrów nie jest uwzględniona.
+        """
+        if not 0 < level < 1:
+            raise ValueError('level musi być w (0, 1)')
+        if isinstance(functional, str) and functional not in FUNCTIONALS:
+            raise ValueError(f'functional musi być funkcją albo jednym z {tuple(FUNCTIONALS)}')
+        fun = FUNCTIONALS[functional] if isinstance(functional, str) else functional
+        S = self.sample(n, seed, innov, project)
+        v = fun(S[:, :, 0], S[:, :, 1], self.result.layout.domain_x)
+        return np.quantile(v, [0.5 - level / 2, 0.5 + level / 2], axis=0).T

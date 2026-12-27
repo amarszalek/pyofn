@@ -2,6 +2,7 @@
 """Testy fasady OFGARCH: prognozy, próbki, przedziały, ponowna estymacja z symulacji."""
 import numpy as np
 import pytest
+from scipy.stats import multivariate_normal, norm
 
 from pyofn.ofcandle import empirical_batch
 from pyofn.ofgarch import DCC, OFGARCH, NodeGARCH, OFCLayout
@@ -88,3 +89,82 @@ def test_reszty_odtwarzaja_dane(fit):
     h, Q = fit.states(y)
     E = np.einsum('tkl,tl->tk', np.linalg.cholesky(to_corr(Q[:-1])), fit.z)
     np.testing.assert_allclose(np.sqrt(h[:-1]) * (fit.mu + fit.sd * E), y, atol=1e-10)
+
+
+# -- próbki i przedziały ----------------------------------------------------
+@pytest.mark.parametrize('innov', ['bootstrap', 'gauss'])
+def test_probki_monotoniczne_i_powtarzalne(fit, innov):
+    fc = fit.forecast(4)
+    S = fc.sample(500, seed=1, innov=innov)
+    assert S.shape == (500, 4, 2, N)
+    X = np.concatenate([S[:, :, 0], S[:, :, 1, ::-1]], axis=-1)
+    assert np.all(np.diff(X, axis=-1) >= 0)
+    assert np.array_equal(S, fc.sample(500, seed=1, innov=innov))
+    # test ma sens tylko wtedy, gdy bez rzutu monotoniczność zawodzi
+    R = fc.sample(500, seed=1, innov=innov, project=False)
+    assert np.any(np.diff(np.concatenate([R[:, :, 0], R[:, :, 1, ::-1]], axis=-1), axis=-1) < -1e-9)
+
+
+def test_srednia_y2_zgodna_z_H(fit):
+    fc = fit.forecast(10)
+    S = fc.sample(40000, seed=2, innov='gauss', project=False).reshape(40000, 10, 2 * N)
+    np.testing.assert_allclose((S ** 2).mean(0), fc.H, rtol=0.05)
+
+
+def test_zakres_jest_liniowy(fit):
+    """
+    U(0) - L(0) to funkcja liniowa węzłów, więc sama symulacja gaussowska odtwarza przedział
+    normalny. Różnicę robi dopiero rozkład innowacji (bootstrap).
+    """
+    fc = fit.forecast(1)
+    k = np.sqrt(fit.mu ** 2 + fit.sd ** 2)
+    s = np.sqrt(fc.H[0]) / k
+    c = np.zeros(2 * N)
+    c[N], c[0] = 1, -1
+    w = c * s * fit.sd
+    m, v = c @ (s * fit.mu), w @ to_corr(fc.Q1) @ w
+    ref = m + norm.ppf([0.05, 0.95]) * np.sqrt(v)
+    got = fc.interval('range', 0.9, n=200000, innov='gauss', project=False)[0]
+    np.testing.assert_allclose(got, ref, atol=0.02 * (ref[1] - ref[0]))
+    boot = fc.interval('range', 0.9, n=50000)[0]
+    assert boot[0] > got[0] + 0.05 * (ref[1] - ref[0])       # skośność: dolny koniec wyżej
+
+
+def test_przedzialy_api(fit):
+    fc = fit.forecast(3)
+    a, b = fc.interval('range', 0.5), fc.interval('range', 0.95)
+    assert a.shape == (3, 2) and np.all(b[:, 0] < a[:, 0]) and np.all(a[:, 1] < b[:, 1])
+    mid = fc.interval(lambda F, G, x: (F[..., -1] + G[..., -1]) / 2)     # środek jądra
+    assert np.all(mid[:, 0] < mid[:, 1])
+    assert np.all(fc.interval('lower')[:, 1] < fc.interval('upper')[:, 1])
+    for kw in (dict(level=1.0), dict(innov='x'), dict(functional='x')):
+        with pytest.raises(ValueError):
+            fc.interval(**kw)
+
+
+# -- log-gęstość i symulacja ------------------------------------------------
+def test_logscore(ofc, fit):
+    ls = fit.logscore()
+    assert ls.shape == (len(ofc.ofc),)
+    np.testing.assert_allclose(fit.logscore(ofc.ofc, ofc.long), ls)
+    # niezależnie: gęstość ostatniego dnia z prognozy zrobionej dzień wcześniej
+    fc = fit.forecast(1, ofc.ofc[:-1], ofc.long[:-1])
+    s = np.sqrt(fc.H[0])
+    cov = np.outer(s * fit.sd, s * fit.sd) * to_corr(fc.Q1)
+    ref = multivariate_normal(s * fit.mu, cov).logpdf(fit.marginal.y[-1])
+    assert ls[-1] == pytest.approx(ref, rel=1e-8)
+
+
+def test_symulacja_dlugiej_sciezki(fit):
+    y = fit.simulate(300, seed=3)
+    assert y.shape == (300, 2 * N) and np.array_equal(y, fit.simulate(300, seed=3))
+    P = fit.simulate(300, seed=3, project=True)
+    assert np.all(np.diff(np.hstack([P[:, :N], P[:, N:][:, ::-1]]), axis=1) >= 0)
+
+
+def test_bez_korelacji_brak_probek(ofc):
+    f = OFGARCH(corr=None, deg=1).fit(ofc.ofc, ofc.long)
+    fc = f.forecast(1)
+    for call in (fc.sample, fc.interval, f.logscore, lambda: f.simulate(10)):
+        with pytest.raises(ValueError, match='korelacji'):
+            call()
