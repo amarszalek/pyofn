@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Testy fasady OFGARCH: prognozy, próbki, przedziały, ponowna estymacja z symulacji."""
+from dataclasses import replace
 import numpy as np
 import pytest
 from scipy.stats import multivariate_normal, norm
@@ -168,3 +169,20 @@ def test_bez_korelacji_brak_probek(ofc):
     for call in (fc.sample, fc.interval, f.logscore, lambda: f.simulate(10)):
         with pytest.raises(ValueError, match='korelacji'):
             call()
+
+
+# -- ponowna estymacja ------------------------------------------------------
+def test_symulacja_i_ponowna_estymacja(fit):
+    """Dane z dopasowanego modelu -> ten sam model odtwarza parametry (mediana z 8 historii).
+    Dynamika korelacji ustawiona na wyraźną: przy a z dopasowania (ok. 0,01) test przeszedłby
+    nawet wtedy, gdyby estymator zwracał a = 0."""
+    true = replace(fit, corr=replace(fit.corr, a=0.05, b=0.90))
+    fits = [OFGARCH(corr=DCC(), deg=1).fit_matrix(true.simulate(3000, seed=s), fit.layout)
+            for s in range(8)]
+    est = np.median([f.marginal.params for f in fits], axis=0)
+    q = fit.marginal.q
+    np.testing.assert_allclose(est[:q], fit.marginal.params[:q], atol=0.45)          # logit rho
+    np.testing.assert_allclose(est[q:], fit.marginal.params[q:], atol=0.12)          # logit pi
+    assert np.median([f.corr.a for f in fits]) == pytest.approx(0.05, abs=0.01)
+    assert np.median([f.corr.b for f in fits]) == pytest.approx(0.90, abs=0.015)
+    np.testing.assert_allclose(np.mean([f.corr.Qbar for f in fits], axis=0), fit.corr.Qbar, atol=0.05)
