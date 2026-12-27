@@ -259,27 +259,18 @@ class Branch(object):
         else:
             raise ValueError('val must be instance of Branch class or scalar')
 
-    # == method
+    # == method; Python derives != as its negation
     def __eq__(self, val):
         if isinstance(val, Branch):
             if not np.array_equal(self.domain_x, val.domain_x):
                 val = val.change_domain(self.domain_x)
-            return np.all(self.fvalue_y == val.fvalue_y)
+            return bool(np.all(self.fvalue_y == val.fvalue_y))
         elif isscalar(val):
-            return np.all(self.fvalue_y == val)
-        else:
-            raise ValueError('val must be instance of Branch class or scalar')
+            return bool(np.all(self.fvalue_y == val))
+        return NotImplemented
 
-    # != method
-    def __ne__(self, val):
-        if isinstance(val, Branch):
-            if not np.array_equal(self.domain_x, val.domain_x):
-                val = val.change_domain(self.domain_x)
-            return np.all(self.fvalue_y != val.fvalue_y)
-        elif isscalar(val):
-            return np.all(self.fvalue_y != val)
-        else:
-            raise ValueError('val must be instance of Branch class or scalar')
+    # mutable and compared by value, hence not hashable
+    __hash__ = None
 
     # call method
     def __call__(self, x, kind='linear'):
@@ -595,33 +586,16 @@ class OFNumber(object):
             return True
         return False
 
-    # == method
+    # == method; Python derives != as its negation
     def __eq__(self, val):
         if isinstance(val, OFNumber):
-            f = self.branch_f == val.branch_f
-            g = self.branch_g == val.branch_g
+            return self.branch_f == val.branch_f and self.branch_g == val.branch_g
         elif isscalar(val):
-            f = self.branch_f == val
-            g = self.branch_g == val
-        else:
-            raise ValueError('val must be instance of OFNumber class or scalar')
-        if f and g:
-            return True
-        return False
+            return self.branch_f == val and self.branch_g == val
+        return NotImplemented
 
-    # != method
-    def __ne__(self, val):
-        if isinstance(val, OFNumber):
-            f = self.branch_f != val.branch_f
-            g = self.branch_g != val.branch_g
-        elif isscalar(val):
-            f = self.branch_f != val
-            g = self.branch_g != val
-        else:
-            raise ValueError('val must be instance of OFNumber class or scalar')
-        if f or g:
-            return True
-        return False
+    # mutable and compared by value, hence not hashable
+    __hash__ = None
     
     # call method
     def __call__(self, x, kind='linear'):
@@ -767,27 +741,26 @@ def expected_array(F, G, x=None):
     return trapz(0.5 * (F + G), x, axis=-1)
 
 
-def fabs(ofn):
+def _map_branches(ofn, func):
+    """Apply a vectorized function to the values of both branches."""
     res = ofn.copy()
-    res.branch_f = Branch(np.abs(res.branch_f.fvalue_y), domain_x=res.domain_x)
-    res.branch_g = Branch(np.abs(res.branch_g.fvalue_y), domain_x=res.domain_x)
+    res.branch_f = Branch(func(ofn.branch_f.fvalue_y), domain_x=ofn.branch_f.domain_x)
+    res.branch_g = Branch(func(ofn.branch_g.fvalue_y), domain_x=ofn.branch_g.domain_x)
     return res
+
+
+def fabs(ofn):
+    return _map_branches(ofn, np.abs)
 
 
 def flog(ofn):
     if (ofn.branch_f.fvalue_y <= 0.0).any() or (ofn.branch_g.fvalue_y <= 0.0).any():
         raise ValueError('ofn must be > 0')
-    res = ofn.copy()
-    res.branch_f = Branch(np.log(res.branch_f.fvalue_y), domain_x=res.domain_x)
-    res.branch_g = Branch(np.log(res.branch_g.fvalue_y), domain_x=res.domain_x)
-    return res
+    return _map_branches(ofn, np.log)
 
 
 def fexp(ofn):
-    res = ofn.copy()
-    res.branch_f = Branch(np.exp(res.branch_f.fvalue_y), domain_x=res.domain_x)
-    res.branch_g = Branch(np.exp(res.branch_g.fvalue_y), domain_x=res.domain_x)
-    return res
+    return _map_branches(ofn, np.exp)
 
 
 def fpower(ofn, p):
