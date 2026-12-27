@@ -2,8 +2,10 @@
 """Testy warstwy korelacji: rekurencja, estymatory, obciążenie `a` na danych bez dynamiki."""
 import numpy as np
 import pytest
+from scipy.stats import multivariate_normal
 
-from pyofn.ofgarch.correlation import dcc_recursion, shrink_corr, standardize, to_corr
+from pyofn.ofgarch.correlation import (CCC, CorrFit, dcc_recursion, gauss_logscore,
+                                       shrink_corr, standardize, to_corr)
 
 D = 6
 RBAR = 0.8 ** np.abs(np.subtract.outer(np.arange(D), np.arange(D)))
@@ -52,3 +54,34 @@ def test_standaryzacja_i_sciaganie(E):
     np.testing.assert_allclose(np.diag(R), 1)
     assert R[0, 1] == pytest.approx(0.9 * np.corrcoef(E[:, 0], E[:, 1])[0, 1])
     np.testing.assert_allclose(to_corr(5 * R), R)
+
+
+def test_macierze_korelacji(E):
+    f = CorrFit(shrink_corr(E), 0.05, 0.9)
+    Q, P = f.q_path(E), f.corr_path(E)
+    np.testing.assert_allclose(Q[0], f.Qbar)
+    np.testing.assert_allclose(Q[-1], 0.05 * f.Qbar + 0.05 * np.outer(E[-1], E[-1]) + 0.9 * Q[-2])
+    assert P.shape == (len(E) + 1, D, D)
+    np.testing.assert_allclose(np.einsum('tkk->tk', P), 1, rtol=1e-12)
+    assert np.linalg.eigvalsh(P).min() > 0
+
+
+def test_ccc_i_przypadki_graniczne(E):
+    f = CCC().fit(E)
+    assert f.a == f.b == 0
+    np.testing.assert_allclose(f.corr_path(E)[7], f.Qbar)
+    np.testing.assert_allclose(CCC(shrink=1).fit(E).Qbar, np.eye(D), atol=1e-15)
+    # a -> 0 w DCC to CCC (gałąź skrótowa w q_path zgodna z pełną rekurencją)
+    np.testing.assert_allclose(CorrFit(f.Qbar, 1e-12, 0.9).corr_path(E)[-1], f.Qbar, atol=1e-9)
+
+
+def test_logscore_jak_scipy(E):
+    f = CorrFit(shrink_corr(E), 0.05, 0.9)
+    P = f.corr_path(E)[:-1]
+    ref = [multivariate_normal(np.full(D, 0.1), P[t]).logpdf(E[t]) for t in range(20)]
+    np.testing.assert_allclose(gauss_logscore(E[:20], np.full(D, 0.1), P[:20]), ref, rtol=1e-10)
+
+
+def test_ccc_bledny_shrink():
+    with pytest.raises(ValueError):
+        CCC(shrink=2)

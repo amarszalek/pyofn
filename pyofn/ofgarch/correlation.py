@@ -50,3 +50,51 @@ def to_corr(Q):
     """Q (..., d, d) -> macierze korelacji."""
     s = np.sqrt(np.einsum('...kk->...k', Q))
     return Q / s[..., :, None] / s[..., None, :]
+
+
+def gauss_logscore(y, mean, cov):
+    """(T,): log-gęstość N(mean_t, cov_t) w punkcie y_t."""
+    L = np.linalg.cholesky(cov)
+    z = np.linalg.solve(L, (y - mean)[..., None])[..., 0]
+    return (-0.5 * (y.shape[-1] * LOG2PI + (z ** 2).sum(-1))
+            - np.log(np.einsum('...kk->...k', L)).sum(-1))
+
+
+@dataclass
+class CorrFit:
+    """Dopasowana warstwa korelacji; CCC ma a = b = 0."""
+    Qbar: np.ndarray
+    a: float = 0.0
+    b: float = 0.0
+    objective: float = np.nan       # maksimum funkcji celu danego estymatora
+    estimator: str = 'ccc'
+
+    def q_path(self, E):
+        """Q_t dla t = 0..T, (T+1, d, d); ostatnia macierz to prognoza na krok po próbie."""
+        T, d = E.shape
+        if self.a == 0:
+            return np.broadcast_to(self.Qbar, (T + 1, d, d))
+        x = (E[:, :, None] * E[:, None, :]).reshape(T, d * d)
+        return dcc_recursion(x, self.Qbar.ravel(), self.a, self.b).reshape(T + 1, d, d)
+
+    def corr_path(self, E):
+        """P_t dla t = 0..T, (T+1, d, d)."""
+        return to_corr(self.q_path(E))
+
+    def loglik(self, E):
+        """Pełna gaussowska log-wiarygodność E (suma po t)."""
+        return float(gauss_logscore(E, 0.0, self.corr_path(E)[:-1]).sum())
+
+
+class CCC:
+    """Stała korelacja węzłów."""
+
+    def __init__(self, shrink=0.001):
+        if not 0 <= shrink <= 1:
+            raise ValueError('shrink musi być w [0, 1]')
+        self.shrink = shrink
+
+    def fit(self, E):
+        out = CorrFit(shrink_corr(E, self.shrink))
+        out.objective = out.loglik(E)
+        return out
