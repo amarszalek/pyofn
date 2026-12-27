@@ -7,15 +7,31 @@ from scipy.interpolate import interp1d
 from scipy.integrate import trapezoid as trapz
 
 
+def _as_domain(domain_x):
+    """Return a validated copy of domain_x: 1-D, strictly increasing, within [0, 1]."""
+    x = np.array(domain_x, dtype=np.double)
+    if x.ndim != 1 or x.size == 0:
+        raise ValueError('domain_x must be a non-empty 1-D sequence')
+    # written so that NaN fails the test as well
+    if not (x[0] >= 0.0 and x[-1] <= 1.0 and (np.diff(x) > 0.0).all()):
+        raise ValueError('domain_x must be strictly increasing and lie in [0, 1]')
+    return x
+
+
 class Branch(object):
     def __init__(self, fvalue_y, domain_x=None):
         super(Branch, self).__init__()
-        assert len(fvalue_y), 'fvalue_y is empty'
-        self.dim = len(fvalue_y)
-        self.domain_x = domain_x
-        if domain_x is None:
-            self.domain_x = np.linspace(0., 1., self.dim)
-        self.fvalue_y = np.asarray(fvalue_y, dtype=np.double)
+        y = np.array(fvalue_y, dtype=np.double)             # always a copy
+        if y.ndim != 1 or y.size == 0:
+            raise ValueError('fvalue_y must be a non-empty 1-D sequence')
+        if not np.isfinite(y).all():
+            raise ValueError('fvalue_y must contain only finite values')
+        x = np.linspace(0., 1., y.size) if domain_x is None else _as_domain(domain_x)
+        if x.size != y.size:
+            raise ValueError('domain_x and fvalue_y must have the same length')
+        self.dim = y.size
+        self.domain_x = x
+        self.fvalue_y = y
     
     # str() method
     def __str__(self):
@@ -302,8 +318,9 @@ class Branch(object):
 
     def change_domain(self, new_domain, kind='linear'):
         res = self.copy()
+        new_domain = _as_domain(new_domain)
         new_y = res(new_domain, kind=kind)
-        res.domain_x = np.array(new_domain, dtype=np.double)
+        res.domain_x = new_domain
         res.fvalue_y = new_y
         res.dim = len(new_y)
         return res
@@ -318,21 +335,23 @@ class Branch(object):
             raise ValueError('plot_as must be ordered or classic')
 
 
+def _as_branch(branch, domain_x, name):
+    """Return a new Branch: a copy of a given one or one built from values."""
+    if isinstance(branch, Branch):
+        return branch.copy()
+    if isinstance(branch, (list, np.ndarray)):
+        return Branch(branch, domain_x=domain_x)
+    raise ValueError(f'{name} must be instance of Branch, list or np.ndarray')
+
+
 class OFNumber(object):
     def __init__(self, branch_f, branch_g, domain_x=None):
         super(OFNumber, self).__init__()
-        if isinstance(branch_f, Branch):
-            self.branch_f = branch_f
-        elif isinstance(branch_f, (list, np.ndarray)):
-            self.branch_f = Branch(branch_f, domain_x=domain_x)
-        else:
-            raise ValueError('branch_f must be instance of Branch, list or np.ndarray')
-        if isinstance(branch_g, Branch):
-            self.branch_g = branch_g
-        elif isinstance(branch_g, (list, np.ndarray)):
-            self.branch_g = Branch(branch_g, domain_x=domain_x)
-        else:
-            raise ValueError('branch_g must be instance of Branch, list or np.ndarray')
+        self.branch_f = _as_branch(branch_f, domain_x, 'branch_f')
+        self.branch_g = _as_branch(branch_g, domain_x, 'branch_g')
+        if not np.array_equal(self.branch_f.domain_x, self.branch_g.domain_x):
+            raise ValueError('branch_f and branch_g must have the same domain_x; '
+                             'use Branch.change_domain first')
     
     # str() method
     def __str__(self):

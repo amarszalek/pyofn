@@ -54,4 +54,61 @@ def test_not_hashable_by_design():
     a = OFNumber([1, 2, 3], [6, 5, 4])
     for obj in (a, a.branch_f):
         with pytest.raises(TypeError):
-            hash(obj)
+            hash(obj)@pytest.mark.parametrize('values', [[], [[1, 2], [3, 4]], [1, np.nan, 3], [1, np.inf, 3]])
+def test_branch_rejects_invalid_values(values):
+    with pytest.raises(ValueError):
+        Branch(values)
+
+
+@pytest.mark.parametrize('domain', [
+    [0, 1],                 # wrong length
+    [0, 0.7, 0.5],          # not increasing
+    [0, 0.5, 0.5],          # repeated node
+    [-0.1, 0.5, 1],         # below 0
+    [0, 0.5, 1.1],          # above 1
+    [0, np.nan, 1],
+])
+def test_branch_rejects_invalid_domain(domain):
+    with pytest.raises(ValueError):
+        Branch([1, 2, 3], domain_x=domain)
+
+
+def test_branch_does_not_share_memory_with_input():
+    y, x = np.array([1.0, 2.0, 3.0]), np.array([0.0, 0.5, 1.0])
+    b = Branch(y, domain_x=x)
+    y[0], x[1] = 100.0, 0.9
+    np.testing.assert_array_equal(b.fvalue_y, [1, 2, 3])
+    np.testing.assert_array_equal(b.domain_x, [0, 0.5, 1])
+
+
+def test_domain_given_as_list():
+    x = [0, 0.2, 1]
+    np.testing.assert_allclose(Branch.init_linear_ab(2, 1, domain_x=x).fvalue_y, [1, 1.4, 3])
+    np.testing.assert_allclose(Branch.init_linear_x0x1(1, 3, domain_x=x).fvalue_y, [1, 1.4, 3])
+    b = Branch([1, 3]).change_domain(x)
+    np.testing.assert_allclose(b.fvalue_y, [1, 1.4, 3])
+    assert b.dim == 3
+
+
+def test_branches_are_not_aliased():
+    b = Branch([1, 2, 3])
+    a = OFNumber(b, b)
+    a.branch_f.fvalue_y[0] = 100.0
+    assert a.branch_g.fvalue_y[0] == 1.0
+    assert b.fvalue_y[0] == 1.0
+
+
+def test_branches_must_share_domain():
+    f = Branch([1, 2, 3], domain_x=[0, 0.5, 1])
+    with pytest.raises(ValueError):
+        OFNumber(f, Branch([5, 4, 3], domain_x=[0, 0.4, 1]))
+    with pytest.raises(ValueError):
+        OFNumber(f, Branch([5, 3]))
+    g = Branch([5, 4, 3], domain_x=[0, 0.4, 1]).change_domain(f.domain_x)
+    assert np.isfinite(OFNumber(f, g).defuzzy())            # explicit resampling is fine
+
+
+def test_ofnumber_rejects_wrong_branch_type():
+    with pytest.raises(ValueError):
+        OFNumber([1, 2, 3], 'abc')
+
