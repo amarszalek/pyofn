@@ -98,3 +98,46 @@ class CCC:
         out = CorrFit(shrink_corr(E, self.shrink))
         out.objective = out.loglik(E)
         return out
+
+
+class DCC(CCC):
+    """
+    DCC(1,1) z celowaniem w Qbar.
+    estimator : 'cl_adjacent' - wiarygodność kompozytowa par sąsiednich węzłów,
+                'full'        - pełna wiarygodność gaussowska.
+    """
+
+    def __init__(self, estimator='cl_adjacent', shrink=0.001):
+        super().__init__(shrink)
+        if estimator not in ESTIMATORS:
+            raise ValueError(f'estimator musi być jednym z {ESTIMATORS}')
+        self.estimator = estimator
+
+    def fit(self, E):
+        T, d = E.shape
+        if d < 2:
+            raise ValueError('DCC wymaga co najmniej 2 węzłów')
+        Qbar = shrink_corr(E, self.shrink)
+        if self.estimator == 'full':
+            def ll(a, b):
+                return CorrFit(Qbar, a, b).loglik(E)
+        else:
+            z1, z2 = E[:, :-1], E[:, 1:]
+            x = np.hstack([E ** 2, z1 * z2])
+            q0 = np.r_[np.diag(Qbar), np.diag(Qbar, 1)]
+
+            def ll(a, b):
+                q = dcc_recursion(x, q0, a, b)[:-1]
+                r = q[:, d:] / np.sqrt(q[:, :d - 1] * q[:, 1:d])
+                one = 1 - r ** 2
+                return (-LOG2PI - 0.5 * np.log(one)
+                        - (z1 ** 2 - 2 * r * z1 * z2 + z2 ** 2) / (2 * one)).sum()
+
+        def ab(t):
+            s, w = expit(t)
+            return s * w, s * (1 - w)
+
+        best = min((minimize(lambda t: -ll(*ab(t)) / T, t0, method='L-BFGS-B',
+                             bounds=[(-10, 10)] * 2) for t0 in STARTS), key=lambda r: r.fun)
+        a, b = ab(best.x)
+        return CorrFit(Qbar, float(a), float(b), -best.fun * T, self.estimator)

@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 from scipy.stats import multivariate_normal
 
-from pyofn.ofgarch.correlation import (CCC, CorrFit, dcc_recursion, gauss_logscore,
+from pyofn.ofgarch.correlation import (CCC, DCC, CorrFit, dcc_recursion, gauss_logscore,
                                        shrink_corr, standardize, to_corr)
 
 D = 6
@@ -85,3 +85,38 @@ def test_logscore_jak_scipy(E):
 def test_ccc_bledny_shrink():
     with pytest.raises(ValueError):
         CCC(shrink=2)
+
+
+def test_cl_dla_pary_to_pelna_wiarygodnosc(E):
+    """Dla d = 2 jest jedna para, więc oba estymatory maksymalizują to samo."""
+    c, f = (DCC(e).fit(E[:, :2]) for e in ('cl_adjacent', 'full'))
+    assert c.objective == pytest.approx(f.objective, rel=1e-8)
+    assert c.a == pytest.approx(f.a, abs=1e-3)
+    assert c.b == pytest.approx(f.b, abs=5e-3)
+
+
+@pytest.mark.parametrize('est', ['cl_adjacent', 'full'])
+def test_odtwarza_parametry(est):
+    rng = np.random.default_rng(1)
+    fits = [DCC(est).fit(standardize(simulate_dcc(0.05, 0.9, 1500, rng), 1.0)[0]) for _ in range(8)]
+    assert np.mean([f.a for f in fits]) == pytest.approx(0.05, abs=0.012)
+    assert np.mean([f.b for f in fits]) == pytest.approx(0.90, abs=0.04)
+
+
+def test_a_dodatnie_bez_dynamiki(E):
+    """
+    Dokumentuje obciążenie: po permutacji wierszy dynamiki nie ma, a oszacowane `a` i tak jest
+    dodatnie (parametr na brzegu). Dopiero porównanie z tym rozkładem coś mówi o `a` z danych.
+    """
+    rng = np.random.default_rng(2)
+    a = np.array([DCC().fit(E[rng.permutation(len(E))]).a for _ in range(20)])
+    print('a po permutacji: średnia', a.mean(), 'maks.', a.max())
+    assert np.all(a >= 0) and a.mean() > 1e-3
+    assert DCC().fit(E).a > a.max()
+
+
+def test_dcc_bledne_argumenty():
+    with pytest.raises(ValueError):
+        DCC('inny')
+    with pytest.raises(ValueError):
+        DCC().fit(np.random.default_rng(0).normal(size=(50, 1)))
