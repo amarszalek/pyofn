@@ -10,7 +10,9 @@ Symulacja z modelu F-OF-GARCH(-CCC/DCC) i rzut na OFN monotoniczne (układ kanon
 from __future__ import annotations
 
 import numpy as np
+from .correlation import to_corr
 
+INNOVATIONS = ('bootstrap', 'gauss')
 
 def project_monotone(Y, chunk=20000):
     """
@@ -36,3 +38,39 @@ def project_monotone(Y, chunk=20000):
         X[idx] = np.maximum.accumulate(A.max(1), axis=1)            # max po j <= i
     X[:, n:] = X[:, n:][:, ::-1].copy()
     return X.reshape(Y.shape)
+
+
+def whiten(E, P):
+    """z_t = L_t^{-1} E_t; P (T, d, d)."""
+    return np.linalg.solve(np.linalg.cholesky(P), E[..., None])[..., 0]
+
+
+def simulate_paths(coefs, corr, mu, sd, h1, Q1, steps, n, rng, driver='own', z_pool=None):
+    """
+    n ścieżek długości `steps` startujących ze stanu (h1, Q1) = prognozy na pierwszy krok.
+    z_pool : (T, d) wybielone reszty do losowania; None -> innowacje N(0, I).
+    Zwraca (n, steps, d) bez rzutu: rekurencja dostaje y z modelu, dzięki czemu
+    E y^2 zgadza się z prognozą analityczną; rzut stosuje się do wyniku.
+    """
+    d = coefs.omega.size
+    h = np.broadcast_to(h1, (n, d))
+    Q = np.asarray(Q1)                                  # (d, d) wspólne, potem (n, d, d)
+    L = np.linalg.cholesky(to_corr(Q))
+    out = np.empty((n, steps, d))
+    for s in range(steps):
+        z = rng.standard_normal((n, d)) if z_pool is None \
+            else z_pool[rng.integers(z_pool.shape[0], size=n)]
+        E = z @ L.T if L.ndim == 2 else np.einsum('nkl,nl->nk', L, z)
+        y = np.sqrt(h) * (mu + sd * E)
+        out[:, s] = y
+        if s + 1 == steps:
+            break
+        u = y ** 2
+        if driver == 'pooled':
+            u = coefs.m * (u / coefs.m).mean(1, keepdims=True)
+        h = coefs.omega + coefs.alpha * u + coefs.beta * h
+        if corr.a > 0:
+            Q = ((1 - corr.a - corr.b) * corr.Qbar + corr.a * E[:, :, None] * E[:, None, :]
+                 + corr.b * Q)
+            L = np.linalg.cholesky(to_corr(Q))
+    return out
