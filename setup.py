@@ -13,7 +13,7 @@ with open("requirements.txt", "r", encoding="utf-8") as reqs_file:
 
 setup(
     name="pyofn",
-    version="0.1.0",
+    version="0.2.0",
     author="Adam Marszałek",
     author_email="amarszalek@pk.edu.pl",
     description="Python package for Ordered Fuzzy Numbers",
