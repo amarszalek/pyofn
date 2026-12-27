@@ -54,7 +54,10 @@ def test_not_hashable_by_design():
     a = OFNumber([1, 2, 3], [6, 5, 4])
     for obj in (a, a.branch_f):
         with pytest.raises(TypeError):
-            hash(obj)@pytest.mark.parametrize('values', [[], [[1, 2], [3, 4]], [1, np.nan, 3], [1, np.inf, 3]])
+            hash(obj)
+
+
+@pytest.mark.parametrize('values', [[], [[1, 2], [3, 4]], [1, np.nan, 3], [1, np.inf, 3]])
 def test_branch_rejects_invalid_values(values):
     with pytest.raises(ValueError):
         Branch(values)
