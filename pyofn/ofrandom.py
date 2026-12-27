@@ -98,7 +98,7 @@ def ofnormal_mu_est(ofs):
 
 
 def ofnormal_sig2_est(ofs, ddof=1):
-    # Var_fuzzy[X] - s^2
+    #  Var_fuzzy[X] - s^2
     s2 = ofnormal_s2_est(ofs, ddof=ddof)
     pofs = ofs.to_positive_order()
     # fmax zapewnia nieujemność wyniku (wariancja nie może być ujemna)
