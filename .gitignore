@@ -164,3 +164,4 @@ cython_debug/
 
 # pytest
 .pytest_cache/
+/anaconda_projects/
